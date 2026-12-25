@@ -190,10 +190,10 @@ jobs:
     env:
       CONFIG: ${{ inputs.config }}
     steps:
-      - name: Check out the planned commit
+      - name: Check out the default branch
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          ref: ${{ needs.bump.outputs.base }}
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - name: Get the patch
@@ -203,22 +203,32 @@ jobs:
           path: ${{ runner.temp }}/patch
 
       - name: Commit and tag
+        id: commit
         env:
+          BASE: ${{ needs.bump.outputs.base }}
           RELEASE: ${{ needs.bump.outputs.release }}
         run: |
           set -euo pipefail
+          if [ "$(git rev-parse HEAD)" != "$BASE" ]; then
+            echo "::notice::The default branch moved during this run; the newer push's own run folds everything."
+            exit 0
+          fi
           git apply --index "$RUNNER_TEMP/patch/bump.patch"
-          # A hook must not be able to change a workflow, which could read the key
-          # on the next push. Only files the committed config names may change here.
-          git show "HEAD:$CONFIG" > "$RUNNER_TEMP/config.toml"
+          # A hook must not be able to change this config, or a workflow, which could
+          # read the key on the next push. Under .github/ only plainly named files
+          # that the committed config names may change.
+          committed_config="$(git show "HEAD:$CONFIG")"
           while IFS= read -r -d '' path; do
+            allowed=true
             case "$path" in
+              "$CONFIG") allowed=false ;;
               .github/*)
-                if ! grep -qF "\"$path\"" "$RUNNER_TEMP/config.toml"; then
-                  echo "::error::The bump changes a file under .github/ that $CONFIG does not name as a source or target."
-                  exit 1
-                fi ;;
+                [[ "$path" =~ ^[A-Za-z0-9._/-]+$ && "$committed_config" == *"\"$path\""* ]] || allowed=false ;;
             esac
+            if [ "$allowed" = false ]; then
+              echo "::error::The bump changes $CONFIG, or a file under .github/ that it does not name as a source or target."
+              exit 1
+            fi
           done < <(git diff --cached --no-renames --name-only -z)
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -233,8 +243,10 @@ jobs:
           # a quoted array. The push below rejects a tag that already exists.
           printf '%s' "$RELEASE" | jq -r '.tags[]' > "$RUNNER_TEMP/tags.txt"
           while IFS= read -r tag; do git tag -- "$tag"; done < "$RUNNER_TEMP/tags.txt"
+          echo "committed=true" >> "$GITHUB_OUTPUT"
 
       - name: Push the branch and tags atomically
+        if: steps.commit.outputs.committed == 'true'
         env:
           DEPLOY_KEY: ${{ secrets.VERSION_BUMP_DEPLOY_KEY }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}

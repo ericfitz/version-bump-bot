@@ -31,7 +31,8 @@ On every push to the default branch, `bump.yml`:
    self-consistent);
 6. hands the change as a patch to a second job on a fresh runner. That job alone
    can read the deploy key, and it runs no hooks or project tools. It refuses a
-   change under `.github/` to a file the config does not name, commits
+   change to the config, or under `.github/` to a file the config does not name,
+   commits
    `chore(version): bump <stream> to X.Y.Z[, ...]` with the folded commits in the
    body, tags it with each bumped stream's `tag`, and pushes the branch and every
    tag in ONE `git push --atomic`. If the push is rejected because the branch
