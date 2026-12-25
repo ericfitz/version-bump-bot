@@ -35,7 +35,7 @@ on:
         required: true
 
 env:
-  VERSION_BUMP_BOT_REF: v1.1.0
+  VERSION_BUMP_BOT_REF: v1.2.0
   BOT_DIR: .version-bump-bot
 
 permissions:
