@@ -36,8 +36,16 @@ def test_bump_workflow_never_interpolates_plan_strings_into_shell():
     text = (ROOT / ".github/workflows/bump.yml").read_text()
     assert "git commit -F" in text
     assert '-m "${{' not in text
-    assert "private-key: ${{ secrets.VERSION_BUMP_APP_PRIVATE_KEY }}" in text
     assert "echo ${{ secrets" not in text
+
+
+def test_only_the_push_step_sees_the_deploy_key():
+    text = (ROOT / ".github/workflows/bump.yml").read_text()
+    steps = text.split("      - name: ")[1:]
+    assert [s.splitlines()[0] for s in steps if "secrets." in s] == [
+        "Commit, tag and push atomically"
+    ]
+    assert "persist-credentials: true" not in text
 
 
 def test_every_action_in_reusable_and_alias_workflows_is_sha_pinned():

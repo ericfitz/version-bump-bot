@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -74,14 +73,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     slug = args.repo_slug or detect_repo_slug(repo)
     if not slug:
         raise VersionBumpError("cannot determine OWNER/REPO; pass --repo-slug")
-    app_id = args.app_id if args.app_id is not None else os.environ.get("VERSION_BUMP_APP_ID")
-    try:
-        app_id_num = int(app_id) if app_id else None
-    except ValueError:
-        raise VersionBumpError(f"app id must be an integer, got {app_id!r}") from None
-    findings = run_doctor(
-        slug, repo / args.config, gh_fetch, app_id_num, args.check_name, repo_dir=repo
-    )
+    findings = run_doctor(slug, repo / args.config, gh_fetch, args.check_name, repo_dir=repo)
     print(format_report(findings))
     return 0 if all(f.ok for f in findings) else 1
 
@@ -126,7 +118,6 @@ def build_parser() -> argparse.ArgumentParser:
         "doctor", help="check repo settings read-only via gh api; print fix commands"
     )
     p.add_argument("--repo-slug", help="OWNER/REPO (default: $GITHUB_REPOSITORY or the origin URL)")
-    p.add_argument("--app-id", type=int, help="GitHub App id expected as the ruleset bypass actor")
     p.add_argument("--check-name", default="Version Guard")
     p.set_defaults(func=cmd_doctor)
     return parser

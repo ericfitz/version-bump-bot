@@ -10,11 +10,12 @@ FIX = Path(__file__).parent / "fixtures" / "doctor"
 CFG = '[[stream]]\nname = "s"\nsource = { file = "v.json", format = "json-semver" }\n'
 
 
-def fetcher(repo="repo_ok", rulesets="rulesets_ok", ruleset="ruleset_ok"):
+def fetcher(repo="repo_ok", rulesets="rulesets_ok", ruleset="ruleset_ok", keys="keys_ok"):
     table = {
         "repos/ericfitz/example": f"{repo}.json",
         "repos/ericfitz/example/rulesets?targets=branch": f"{rulesets}.json",
         "repos/ericfitz/example/rulesets/42": f"{ruleset}.json",
+        "repos/ericfitz/example/keys": f"{keys}.json",
     }
     calls = []
 
@@ -35,12 +36,13 @@ def cfg_path(tmp_path):
 
 def test_all_ok(cfg_path):
     fetch = fetcher()
-    findings = run_doctor("ericfitz/example", cfg_path, fetch, app_id=123456)
+    findings = run_doctor("ericfitz/example", cfg_path, fetch)
     assert all(f.ok for f in findings), format_report(findings)
     assert [f.check for f in findings] == [
         "config",
         "merge settings",
         "bypass actor",
+        "deploy key",
         "required check",
     ]
     assert all(p.startswith("repos/") for p in fetch.calls)  # read-only GETs only
@@ -51,7 +53,6 @@ def test_bad_settings_print_fix_commands(cfg_path):
         "ericfitz/example",
         cfg_path,
         fetcher(repo="repo_bad", ruleset="ruleset_bad"),
-        app_id=123456,
     )
     by = {f.check: f for f in findings}
     assert not by["merge settings"].ok
@@ -61,7 +62,7 @@ def test_bad_settings_print_fix_commands(cfg_path):
     assert "gh api -X PUT repos/ericfitz/example/rulesets/42" in by["bypass actor"].fix
     fixed = json.loads(by["bypass actor"].fix.split("<<'JSON'\n", 1)[1].rsplit("\nJSON", 1)[0])
     assert fixed["bypass_actors"] == [
-        {"actor_id": 123456, "actor_type": "Integration", "bypass_mode": "always"}
+        {"actor_id": None, "actor_type": "DeployKey", "bypass_mode": "always"}
     ]
     contexts = [
         c["context"]
@@ -74,25 +75,24 @@ def test_bad_settings_print_fix_commands(cfg_path):
 
 
 def test_no_ruleset_prints_post(cfg_path):
-    findings = run_doctor(
-        "ericfitz/example", cfg_path, fetcher(rulesets="rulesets_none"), app_id=123456
-    )
+    findings = run_doctor("ericfitz/example", cfg_path, fetcher(rulesets="rulesets_none"))
     by = {f.check: f for f in findings}
     assert not by["bypass actor"].ok
     assert "gh api -X POST repos/ericfitz/example/rulesets" in by["bypass actor"].fix
 
 
-def test_missing_app_id_cannot_verify_actor(cfg_path):
-    findings = run_doctor("ericfitz/example", cfg_path, fetcher(), app_id=None)
-    by = {f.check: f for f in findings}
-    assert by["bypass actor"].ok  # exactly one Integration actor; id unverified
-    assert "--app-id" in by["bypass actor"].detail
+def test_deploy_key_must_be_the_only_writer(cfg_path):
+    for keys in ("keys_none", "keys_two"):
+        findings = run_doctor("ericfitz/example", cfg_path, fetcher(keys=keys))
+        by = {f.check: f for f in findings}
+        assert by["bypass actor"].ok and not by["deploy key"].ok
+        assert "set-deploy-key.sh ericfitz/example" in by["deploy key"].fix
 
 
 def test_invalid_config_is_a_finding(tmp_path):
     p = tmp_path / "bad.toml"
     p.write_text("[[stream]]\nname = 'x'\n")
-    findings = run_doctor("ericfitz/example", p, fetcher(), app_id=123456)
+    findings = run_doctor("ericfitz/example", p, fetcher())
     assert not findings[0].ok and findings[0].check == "config"
 
 
@@ -117,17 +117,13 @@ def test_detect_repo_slug(repo, monkeypatch):
 
 
 def test_multiple_rulesets_and_custom_check_name(cfg_path):
-    findings = run_doctor(
-        "ericfitz/example", cfg_path, fetcher(), app_id=123456, check_name="Other Check"
-    )
+    findings = run_doctor("ericfitz/example", cfg_path, fetcher(), check_name="Other Check")
     by = {f.check: f for f in findings}
     assert not by["required check"].ok and "Other Check" in by["required check"].detail
 
 
 def test_report_heredoc_fix_is_pasteable(cfg_path):
-    findings = run_doctor(
-        "ericfitz/example", cfg_path, fetcher(ruleset="ruleset_bad"), app_id=123456
-    )
+    findings = run_doctor("ericfitz/example", cfg_path, fetcher(ruleset="ruleset_bad"))
     lines = format_report(findings).splitlines()
     assert "JSON" in lines  # terminator unindented
     start = next(i for i, ln in enumerate(lines) if "<<'JSON'" in ln)
@@ -139,31 +135,6 @@ def test_report_heredoc_fix_is_pasteable(cfg_path):
     assert proc.returncode == 0, proc.stderr
 
 
-def _fix_body(finding):
-    return json.loads(finding.fix.split("<<'JSON'\n", 1)[1].rsplit("\nJSON", 1)[0])
-
-
-def test_no_app_id_fix_keeps_existing_actor(cfg_path, tmp_path):
-    findings = run_doctor(
-        "ericfitz/example", cfg_path, fetcher(ruleset="ruleset_missing_check"), app_id=None
-    )
-    by = {f.check: f for f in findings}
-    assert by["bypass actor"].ok and not by["required check"].ok
-    assert _fix_body(by["required check"])["bypass_actors"] == [
-        {"actor_id": 123456, "actor_type": "Integration", "bypass_mode": "always"}
-    ]
-    assert "placeholder" not in by["required check"].detail
-
-
-def test_no_app_id_no_actor_placeholder_is_explicit(cfg_path):
-    findings = run_doctor(
-        "ericfitz/example", cfg_path, fetcher(rulesets="rulesets_none"), app_id=None
-    )
-    by = {f.check: f for f in findings}
-    assert "--app-id" in by["bypass actor"].detail
-    assert _fix_body(by["bypass actor"])["bypass_actors"][0]["actor_id"] == 0
-
-
 def _cli_fetch(monkeypatch, **kw):
     from version_bump import cli
 
@@ -171,28 +142,17 @@ def _cli_fetch(monkeypatch, **kw):
     monkeypatch.setattr(cli, "gh_fetch", inner)
 
 
-def test_cmd_doctor_exit_codes_and_env_app_id(repo, monkeypatch, capsys):
+def test_cmd_doctor_exit_codes(repo, monkeypatch, capsys):
     from version_bump.cli import main
 
     repo.write(".github/version-bump.toml", CFG)
-    monkeypatch.delenv("VERSION_BUMP_APP_ID", raising=False)
     args = ["--repo", str(repo.path), "doctor", "--repo-slug", "ericfitz/example"]
     _cli_fetch(monkeypatch)
-    assert main([*args, "--app-id", "123456"]) == 0
-    assert "FAIL" not in capsys.readouterr().out
-    # env fallback: a wrong App id fails, the right one passes
-    monkeypatch.setenv("VERSION_BUMP_APP_ID", "999")
-    assert main(args) == 1
-    assert "expected App 999" in capsys.readouterr().out
-    monkeypatch.setenv("VERSION_BUMP_APP_ID", "123456")
     assert main(args) == 0
+    assert "FAIL" not in capsys.readouterr().out
     _cli_fetch(monkeypatch, repo="repo_bad", ruleset="ruleset_bad")
     assert main(args) == 1
     assert "FAIL merge settings" in capsys.readouterr().out
-    monkeypatch.setenv("VERSION_BUMP_APP_ID", "not-a-number")
-    assert main(args) == 1
-    captured = capsys.readouterr()
-    assert "app id must be an integer" in captured.err and "Traceback" not in captured.err
 
 
 def test_lists_synced_lockfiles(tmp_path):
@@ -206,7 +166,7 @@ def test_lists_synced_lockfiles(tmp_path):
     (tmp_path / "uv.lock").write_text(
         '[[package]]\nname = "app"\nversion = "1.0.0"\nsource = { editable = "." }\n'
     )
-    findings = run_doctor("ericfitz/example", cfg, fetcher(), app_id=123456, repo_dir=tmp_path)
+    findings = run_doctor("ericfitz/example", cfg, fetcher(), repo_dir=tmp_path)
     locks = [f for f in findings if f.check == "lockfile"]
     assert len(locks) == 1 and locks[0].ok
     assert "uv.lock" in locks[0].detail and "'app'" in locks[0].detail
