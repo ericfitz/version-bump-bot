@@ -30,6 +30,10 @@ _STRIP_KEYS = (
     "current_user_can_bypass",
 )
 
+DEPLOY_KEY_TITLE = "version-bump-bot"  # set by scripts/set-deploy-key.sh
+# Rulesets name deploy keys as a class: this covers every write deploy key of the repo.
+_DEPLOY_KEY_ACTOR = {"actor_id": None, "actor_type": "DeployKey", "bypass_mode": "always"}
+
 
 @dataclass
 class Finding:
@@ -110,28 +114,11 @@ def _matches_check(context: str, check_name: str) -> bool:
     return context == check_name or context.endswith(" / " + check_name)
 
 
-def _app_actor(app_id: int | None, existing: list[dict[str, Any]]) -> dict[str, Any]:
-    """The App bypass actor. Without --app-id keep an existing Integration actor's id; only when
-    there is none does the actor_id 0 placeholder appear (callers say so in the finding)."""
-    if app_id is None:
-        known = [a for a in existing if a.get("actor_type") == "Integration"]
-        actor_id = known[0]["actor_id"] if known else 0
-    else:
-        actor_id = app_id
-    return {
-        "actor_id": actor_id,
-        "actor_type": "Integration",
-        "bypass_mode": "always",
-    }
-
-
-def _fixed_ruleset(
-    rs: dict[str, Any], app_id: int | None, check_name: str, check_context: str
-) -> dict[str, Any]:
+def _fixed_ruleset(rs: dict[str, Any], check_name: str, check_context: str) -> dict[str, Any]:
     fixed = copy.deepcopy(rs)
     for k in _STRIP_KEYS:
         fixed.pop(k, None)
-    fixed["bypass_actors"] = [_app_actor(app_id, rs.get("bypass_actors", []))]
+    fixed["bypass_actors"] = [_DEPLOY_KEY_ACTOR]
     rules = [r for r in fixed.get("rules", []) if r.get("type") != "required_status_checks"]
     existing = [r for r in fixed.get("rules", []) if r.get("type") == "required_status_checks"]
     checks = existing[0]["parameters"].get("required_status_checks", []) if existing else []
@@ -150,13 +137,13 @@ def _fixed_ruleset(
     return fixed
 
 
-def _new_ruleset(app_id: int | None, check_context: str) -> dict[str, Any]:
+def _new_ruleset(check_context: str) -> dict[str, Any]:
     return {
         "name": "default-branch",
         "target": "branch",
         "enforcement": "active",
         "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
-        "bypass_actors": [_app_actor(app_id, [])],
+        "bypass_actors": [_DEPLOY_KEY_ACTOR],
         "rules": [
             {"type": "deletion"},
             {"type": "non_fast_forward"},
@@ -185,7 +172,6 @@ def run_doctor(
     repo_slug: str,
     config_path: Path,
     fetch: Fetch,
-    app_id: int | None,
     check_name: str = "Version Guard",
     repo_dir: Path | None = None,
 ) -> list[Finding]:
@@ -210,12 +196,10 @@ def run_doctor(
     default_branch = repo.get("default_branch", "main")
     rulesets = _default_branch_rulesets(repo_slug, default_branch, fetch)
     check_context = f"guard / {check_name}"
-    placeholder = " (the fix uses actor_id 0 as a placeholder: pass --app-id)"
     if not rulesets:
-        note = placeholder if app_id is None else ""
-        fix = _heredoc("POST", f"repos/{repo_slug}/rulesets", _new_ruleset(app_id, check_context))
+        fix = _heredoc("POST", f"repos/{repo_slug}/rulesets", _new_ruleset(check_context))
         findings.append(
-            Finding(False, "bypass actor", f"no active ruleset targets {default_branch}{note}", fix)
+            Finding(False, "bypass actor", f"no active ruleset targets {default_branch}", fix)
         )
         findings.append(
             Finding(False, "required check", f"no ruleset requires {check_name!r}", fix)
@@ -223,50 +207,43 @@ def run_doctor(
         return findings
 
     actors = [a for rs in rulesets for a in rs.get("bypass_actors", [])]
-    note = (
-        placeholder
-        if app_id is None and not any(a.get("actor_type") == "Integration" for a in actors)
-        else ""
-    )
     fix = _heredoc(
         "PUT",
         f"repos/{repo_slug}/rulesets/{rulesets[0]['id']}",
-        _fixed_ruleset(rulesets[0], app_id, check_name, check_context),
+        _fixed_ruleset(rulesets[0], check_name, check_context),
     )
-    one_integration = (
+    only_deploy_key = (
         len(actors) == 1
-        and actors[0].get("actor_type") == "Integration"
+        and actors[0].get("actor_type") == "DeployKey"
         and actors[0].get("bypass_mode") == "always"
     )
-    if not one_integration:
-        findings.append(
-            Finding(
-                False,
-                "bypass actor",
-                f"expected exactly one Integration bypass actor (the App), found {actors}{note}",
-                fix,
-            )
-        )
-    elif app_id is None:
-        findings.append(
-            Finding(
-                True,
-                "bypass actor",
-                f"one Integration actor {actors[0]['actor_id']}; "
-                "pass --app-id to verify it is the App",
-            )
-        )
-    elif actors[0].get("actor_id") != app_id:
-        findings.append(
-            Finding(
-                False,
-                "bypass actor",
-                f"bypass actor is {actors[0]['actor_id']}, expected App {app_id}",
-                fix,
-            )
-        )
+    if only_deploy_key:
+        findings.append(Finding(True, "bypass actor", "deploy keys are the only bypass actor"))
     else:
-        findings.append(Finding(True, "bypass actor", f"App {app_id} is the only bypass actor"))
+        findings.append(
+            Finding(
+                False,
+                "bypass actor",
+                f"expected deploy keys as the only bypass actor, found {actors}",
+                fix,
+            )
+        )
+    writers = [
+        k for k in fetch(f"repos/{repo_slug}/keys?per_page=100") if not k.get("read_only", True)
+    ]
+    others = [k for k in writers if k.get("title") != DEPLOY_KEY_TITLE]
+    fixes = [f"gh repo deploy-key delete {k['id']} -R {repo_slug}" for k in others]
+    if len(writers) - len(others) != 1:
+        fixes.append(f"scripts/set-deploy-key.sh {repo_slug}")
+    findings.append(
+        Finding(
+            not fixes,
+            "deploy key",
+            f"expected {DEPLOY_KEY_TITLE!r} as the only deploy key with write access, found "
+            f"{[k.get('title') for k in writers]}",
+            "\n".join(fixes) or None,
+        )
+    )
 
     contexts = _check_contexts(rulesets)
     if any(_matches_check(c, check_name) for c in contexts):
@@ -276,7 +253,7 @@ def run_doctor(
             Finding(
                 False,
                 "required check",
-                f"{check_name!r} is not a required check (found {contexts}){note}",
+                f"{check_name!r} is not a required check (found {contexts})",
                 fix,
             )
         )

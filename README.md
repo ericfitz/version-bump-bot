@@ -7,8 +7,8 @@ Repo-specific needs (several version streams, generated files, release tags)
 are declared in `.github/version-bump.toml`, not coded per repo.
 
 - Runtime: a reusable GitHub Actions workflow plus a standard-library-only
-  Python CLI (`version-bump`), run with `uv`. The GitHub App
-  `ericfitz-version-bump` is only an identity; there is no hosted service.
+  Python CLI (`version-bump`), run with `uv`. It pushes with a deploy key; there
+  is no hosted service.
 - Design: `docs/superpowers/specs/2026-10-03-version-bump-bot-design.md`.
 - Releases: tags `vX.Y.Z` plus the moving alias `v1`. Pin `@v1` or an exact tag.
 - Supply chain: every third-party action in the reusable workflows is pinned to a commit SHA.
@@ -17,9 +17,9 @@ are declared in `.github/version-bump.toml`, not coded per repo.
 
 On every push to the default branch, `bump.yml`:
 
-1. skips itself when the push actor is the App's bot user and the head commit
+1. skips itself when the head commit is committed by `github-actions[bot]` and its
    subject starts with `chore(version)` (guard 1 against cascades);
-2. mints an installation token, checks out the default branch with full history;
+2. checks out the default branch with full history;
 3. runs `version-bump plan`: pending commits are the first-parent commits after
    the last commit that changed any stream's source **value** (guard 2); each
    one bumps every stream it triggers by its subject (the squash-merge PR title:
@@ -29,15 +29,20 @@ On every push to the default branch, `bump.yml`:
    truth first, then every target), then each bumped stream's `after` hooks;
 5. re-plans the working tree and requires nothing pending (the commit is
    self-consistent);
-6. commits `chore(version): bump <stream> to X.Y.Z[, ...]` with the folded
-   commits in the body, creates each bumped stream's `tag` locally at that
-   commit (a tag on a different commit is a hard error, so a conflict fails
-   before anything is pushed), then pushes the branch and every tag in ONE
-   `git push --atomic`. If the push is rejected because the branch moved, it
-   exits 0 (the newer push's run folds everything); any other rejection fails,
-   naming the App that must be the bypass actor. Adopters with a tag ruleset
-   must add the App as a bypass actor there too (`doctor` does not check tag
-   rulesets).
+6. hands the change as a patch to a second job on a fresh runner. That job alone
+   can read the deploy key, and it runs no hooks or project tools. It refuses a
+   change to the config, or under `.github/` to a file the config does not name,
+   commits
+   `chore(version): bump <stream> to X.Y.Z[, ...]` with the folded commits in the
+   body, tags it with each bumped stream's `tag`, and pushes the branch and every
+   tag in ONE `git push --atomic`. If the push is rejected because the branch
+   moved, it exits 0 (the newer push's run folds everything); any other
+   rejection, such as a tag that already exists, fails and names the bypass actor
+   it needs. Adopters with a tag ruleset must add deploy keys as a bypass actor
+   there too (`doctor` does not check tag rulesets).
+
+Hooks still decide what goes into the files they generate, and that is pushed to
+the default branch without review, so run only tools you trust.
 
 On every pull request, `guard.yml` runs `version-bump guard`: it fails when any
 stream's source value or target value differs between the merge base and the
@@ -51,13 +56,11 @@ workflow's check `<caller job> / <called job>`; keep the caller job id `guard`).
 Do the steps in this order. The caller workflow goes in last: once it is on the
 default branch, every push runs `bump.yml` and every PR runs the guard.
 
-1. **Install the App** `ericfitz-version-bump` on the repo (Contents read/write,
-   Workflows read/write, Metadata read). Set the two secrets locally; values never go into chat or logs:
-   `gh secret set VERSION_BUMP_APP_ID` and `gh secret set VERSION_BUMP_APP_PRIVATE_KEY < key.pem`.
-   Repos that run Dependabot also need them in the Dependabot secret store
-   (`gh secret set --app dependabot ...`). The App and both secrets must exist
-   BEFORE the first merge that includes the caller workflow; otherwise
-   `create-github-app-token` fails on every push to the default branch.
+1. **Create the deploy key:** `scripts/set-deploy-key.sh OWNER/REPO`. It makes a
+   write deploy key and stores the private half as the repo's
+   `VERSION_BUMP_DEPLOY_KEY` Actions secret; rerun it to rotate. Each repo needs
+   its own key. Do this BEFORE the first merge that includes the caller
+   workflow; otherwise every push to the default branch fails.
 2. **Add `.github/version-bump.toml`** (see Config) and commit the version files
    (the fold base is the last commit that set a source value; a repo with no such
    commit fails `plan` with a clear error).
@@ -71,16 +74,17 @@ default branch, every push runs `bump.yml` and every PR runs the guard.
    ```
 
    If the fold is unwanted, land a manual baseline bump BEFORE the guard/caller
-   workflow is added. Afterwards the guard rejects a hand bump and only the App
-   can push to the default branch.
-3. **Repo settings:** squash merges only, squash commit title `PR_TITLE`; the App
-   is the **only** bypass actor on the default-branch ruleset (and on any tag
-   ruleset covering the stream `tag` pattern); `guard / Version Guard` is a
+   workflow is added. Afterwards the guard rejects a hand bump and only the deploy
+   key can push to the default branch.
+3. **Repo settings:** squash merges only, squash commit title `PR_TITLE`; "Deploy
+   keys" is the **only** bypass actor on the default-branch ruleset (and on any
+   tag ruleset covering the stream `tag` pattern). That entry covers every write
+   deploy key of the repo, so keep only this one. `guard / Version Guard` is a
    required check. Verify everything read-only and get the exact `gh api`
    commands for anything missing; it should come back clean:
 
    ```sh
-   uv run --project /path/to/version-bump-bot version-bump doctor --app-id <APP_ID>
+   uv run --project /path/to/version-bump-bot version-bump doctor
    ```
 
 4. **Add a thin caller workflow last**, `.github/workflows/version.yml`:
@@ -181,14 +185,13 @@ All subcommands take `--repo DIR` (default cwd) and `--config PATH`
 | `hooks --plan FILE` | runs each bumped stream's `after` commands. |
 | `guard --base SHA [--head REF]` | read-only value comparison, then `verify` commands. |
 | `tag --plan FILE [--commit SHA]` | creates the plan's tags locally (idempotent, never moves one); prints `{"created","existing","all"}`. |
-| `doctor [--repo-slug O/R] [--app-id N] [--check-name NAME]` | read-only `gh api` checks of merge settings, bypass actor, required check and config; prints fix commands. |
+| `doctor [--repo-slug O/R] [--check-name NAME]` | read-only `gh api` checks of merge settings, bypass actor, deploy key, required check and config; prints fix commands. |
 
 Reusable workflow inputs (all optional):
 
 | Input | Workflow | Default | Meaning |
 |---|---|---|---|
 | `setup` | `bump.yml` | `""` | toolchains the `after` hooks need (grammar below) |
-| `app_slug` | `bump.yml` | `ericfitz-version-bump` | slug of the App whose bot user pushes the bump; must equal the installed App's slug, or the no-cascade skip guard fails open (one wasted run per bump) |
 | `bot_ref` | both | `""` (embedded release tag) | ref of `ericfitz/version-bump-bot` to run |
 | `config` | both | `.github/version-bump.toml` | path of the config in the calling repo |
 
@@ -217,12 +220,7 @@ PR titles drive the level: `feat:` minor, `feat!:`/`fix!:` major, else patch.
 Merge policy here is the same as for adopters: squash-only, squash commit title =
 PR title.
 
-Before the first merge that includes `version.yml`, the App must be installed
-on this repo and both secrets set (see AdoptThe App holds Workflows: read/write because the release push on this repo
-rewrites `.github/workflows/bump.yml` and `guard.yml`. Without that permission
-GitHub rejects the push ("refusing to allow a GitHub App to create or update
-workflow"), and the bump job then reports a misleading bypass-actor error below
-git's message. Adopters whose targets live under `.github/workflows/` rely on the
-same permission.opter permission list.
+Before the first merge that includes `version.yml`, this repo needs its deploy
+key (see Adopting a repo).
 
 The first release is a PR titled `feat!: release version-bump-bot 1.0.0`.

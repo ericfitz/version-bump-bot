@@ -2,8 +2,8 @@
 # Design: docs/superpowers/specs/2026-10-03-version-bump-bot-design.md (Workflows / bump).
 #
 # No cascade, two independent guards:
-#   1. the job is skipped when the push actor is the App's bot user and the head
-#      commit subject starts with "chore(version)";
+#   1. the job is skipped when the head commit is committed by github-actions[bot]
+#      and its subject starts with "chore(version)";
 #   2. `version-bump plan` folds only commits after the last one that changed a
 #      stream's source VALUE, and the bump commit changes those values.
 #
@@ -21,10 +21,6 @@ on:
           name@version go-install entries (oapi-codegen@v2.7.1, or a full module path).
         type: string
         default: ""
-      app_slug:
-        description: Slug of the GitHub App whose bot user pushes the bump commit.
-        type: string
-        default: ericfitz-version-bump
       bot_ref:
         description: Ref of ericfitz/version-bump-bot to run (default is the embedded release tag).
         type: string
@@ -34,9 +30,8 @@ on:
         type: string
         default: .github/version-bump.toml
     secrets:
-      VERSION_BUMP_APP_ID:
-        required: true
-      VERSION_BUMP_APP_PRIVATE_KEY:
+      VERSION_BUMP_DEPLOY_KEY:
+        description: Private half of a deploy key with write access to the calling repo.
         required: true
 
 env:
@@ -46,35 +41,36 @@ env:
 permissions:
   contents: read
 
+# One run at a time, from planning to pushing. The run for the bot's own bump
+# commit does nothing, so it gets its own group: a group holds one waiting run,
+# and it would otherwise replace a waiting run that has commits to bump.
+concurrency:
+  group: >-
+    version-bump-${{ github.repository }}${{ github.event.head_commit.committer.name == 'github-actions[bot]' && '-skip' || '' }}
+  cancel-in-progress: false
+
 jobs:
   bump:
     name: Version Bump
     # Skip guard (1): the bot's own bump commit never starts a bump.
     if: >-
-      ${{ !(github.actor == format('{0}[bot]', inputs.app_slug)
+      ${{ !(github.event.head_commit.committer.name == 'github-actions[bot]'
             && startsWith(github.event.head_commit.message, 'chore(version)')) }}
     runs-on: ubuntu-latest
-    concurrency:
-      group: version-bump-${{ github.repository }}
-      cancel-in-progress: false
+    outputs:
+      bumped: ${{ steps.plan.outputs.bumped }}
+      base: ${{ steps.plan.outputs.base }}
+      release: ${{ steps.plan.outputs.release }}
     env:
       CONFIG: ${{ inputs.config }}
     steps:
-      - name: Mint an App installation token
-        id: token
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
-        with:
-          app-id: ${{ secrets.VERSION_BUMP_APP_ID }}
-          private-key: ${{ secrets.VERSION_BUMP_APP_PRIVATE_KEY }}
-
       - name: Check out the default branch (full history and tags)
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
           fetch-tags: true
-          token: ${{ steps.token.outputs.token }}
-          persist-credentials: true
+          persist-credentials: false
 
       - name: Check out version-bump-bot
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -99,7 +95,11 @@ jobs:
           cat "$RUNNER_TEMP/plan.json"
           echo "::${STOP_TOKEN}::"
           jq -r '.warnings[]? | gsub("%";"%25") | gsub("\r";"%0D") | gsub("\n";"%0A") | "::warning::" + .' "$RUNNER_TEMP/plan.json"
-          echo "bumped=$(jq '.streams | length' "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
+          {
+            echo "bumped=$(jq '.streams | length' "$RUNNER_TEMP/plan.json")"
+            echo "base=$(git rev-parse HEAD)"
+            echo "release=$(jq -c '{message: (.commit_subject + "\n\n" + .commit_body), tags: ([.streams[].tag | select(. != null and . != "")] | unique)}' "$RUNNER_TEMP/plan.json")"
+          } >> "$GITHUB_OUTPUT"
           if [ "$(jq '.streams | length' "$RUNNER_TEMP/plan.json")" = "0" ]; then
             echo "::notice::Nothing to bump."
           fi
@@ -163,43 +163,118 @@ jobs:
             exit 1
           fi
 
-      - name: Commit, tag and push atomically
+      - name: Write the change as a patch
         if: steps.plan.outputs.bumped != '0'
-        env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-          APP_SLUG: ${{ steps.token.outputs.app-slug }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
-          BOT_USER="${APP_SLUG}[bot]"
-          BOT_ID="$(gh api "users/${BOT_USER}" --jq .id)"
-          git config user.name "$BOT_USER"
-          git config user.email "${BOT_ID}+${BOT_USER}@users.noreply.github.com"
-          jq -r '.commit_subject + "\n\n" + .commit_body' "$RUNNER_TEMP/plan.json" > "$RUNNER_TEMP/message.txt"
           git add -u
+          git diff --cached --binary > "$RUNNER_TEMP/bump.patch"
+
+      - name: Hand the patch to the push job
+        if: steps.plan.outputs.bumped != '0'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: version-bump-patch
+          path: ${{ runner.temp }}/bump.patch
+          if-no-files-found: error
+          retention-days: 1
+
+  # The deploy key can push past the branch ruleset, so it exists only in this
+  # job: a fresh runner that executes none of the adopter's hooks or tools. The
+  # commit message and tags come from the Plan step, which ran before any hook.
+  push:
+    name: Push Version Bump
+    needs: bump
+    if: needs.bump.outputs.bumped != '0'
+    runs-on: ubuntu-latest
+    env:
+      CONFIG: ${{ inputs.config }}
+    steps:
+      - name: Check out the default branch
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Get the patch
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: version-bump-patch
+          path: ${{ runner.temp }}/patch
+
+      - name: Commit and tag
+        id: commit
+        env:
+          BASE: ${{ needs.bump.outputs.base }}
+          RELEASE: ${{ needs.bump.outputs.release }}
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse HEAD)" != "$BASE" ]; then
+            echo "::notice::The default branch moved during this run; the newer push's own run folds everything."
+            exit 0
+          fi
+          git apply --index "$RUNNER_TEMP/patch/bump.patch"
+          # A hook must not be able to change this config, or a workflow, which could
+          # read the key on the next push. Under .github/ only plainly named files
+          # that the committed config names may change.
+          config="$(git ls-files --full-name --error-unmatch -- "$CONFIG")"
+          git show "HEAD:$config" | python3 -I -c '
+          import sys, tomllib
+          for stream in tomllib.load(sys.stdin.buffer)["stream"]:
+              for spec in [stream["source"], *stream.get("targets", [])]:
+                  print(spec["file"])
+          ' > "$RUNNER_TEMP/declared.txt"
+          while IFS= read -r -d '' path; do
+            allowed=true
+            case "$path" in
+              "$config") allowed=false ;;
+              .github/*)
+                [[ "$path" =~ ^[A-Za-z0-9._/-]+$ ]] && grep -qxF -- "$path" "$RUNNER_TEMP/declared.txt" || allowed=false ;;
+            esac
+            if [ "$allowed" = false ]; then
+              echo "::error::The bump changes $config, or a file under .github/ that it does not name as a source or target."
+              exit 1
+            fi
+          done < <(git diff --cached --no-renames --name-only -z)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          printf '%s' "$RELEASE" | jq -r .message > "$RUNNER_TEMP/message.txt"
           # git commit and git log echo the commit subject (derived from PR titles).
           STOP_TOKEN="$(uuidgen)"
           echo "::stop-commands::${STOP_TOKEN}"
           git commit -F "$RUNNER_TEMP/message.txt"
           git --no-pager log -1 --stat
           echo "::${STOP_TOKEN}::"
-          # Tags are created locally at the bump commit first: a conflicting existing
-          # tag fails here, before anything is pushed. Tag names never touch the shell
-          # as text; they travel through files and a quoted array.
-          uv run --no-dev --project "$BOT_DIR" version-bump --config "$CONFIG" tag --plan "$RUNNER_TEMP/plan.json" > "$RUNNER_TEMP/tags.json"
-          STOP_TOKEN="$(uuidgen)"
-          echo "::stop-commands::${STOP_TOKEN}"
-          cat "$RUNNER_TEMP/tags.json"
-          echo "::${STOP_TOKEN}::"
-          jq -r '.all[] | "refs/tags/" + .' "$RUNNER_TEMP/tags.json" > "$RUNNER_TEMP/tag-refs.txt"
-          mapfile -t TAG_REFS < "$RUNNER_TEMP/tag-refs.txt"
+          # Tag names never touch the shell as text; they travel through a file and
+          # a quoted array. The push below rejects a tag that already exists.
+          printf '%s' "$RELEASE" | jq -r '.tags[]' > "$RUNNER_TEMP/tags.txt"
+          while IFS= read -r tag; do git tag -- "$tag"; done < "$RUNNER_TEMP/tags.txt"
+          echo "committed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Push the branch and tags atomically
+        if: steps.commit.outputs.committed == 'true'
+        env:
+          DEPLOY_KEY: ${{ secrets.VERSION_BUMP_DEPLOY_KEY }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          mapfile -t TAGS < "$RUNNER_TEMP/tags.txt"
+          TAG_REFS=("${TAGS[@]/#/refs/tags/}")
+          SSH_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SSH_DIR"' EXIT
+          (umask 077 && printf '%s\n' "$DEPLOY_KEY" > "$SSH_DIR/key")
+          # From https://api.github.com/meta (ssh_keys).
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$SSH_DIR/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $SSH_DIR/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$SSH_DIR/known_hosts"
+          git remote set-url origin "git@github.com:${GITHUB_REPOSITORY}.git"
           if git push --atomic origin "HEAD:refs/heads/${DEFAULT_BRANCH}" "${TAG_REFS[@]}"; then
             exit 0
           fi
           git fetch origin "$DEFAULT_BRANCH"
-          if [ "$(git rev-parse "origin/${DEFAULT_BRANCH}")" != "$(git rev-parse 'HEAD^')" ]; then
+          remote_head="$(git rev-parse FETCH_HEAD)"
+          if [ "$remote_head" != "$(git rev-parse 'HEAD^')" ]; then
             echo "::notice::${DEFAULT_BRANCH} moved during this run; the newer push's own run folds everything."
             exit 0
           fi
-          echo "::error::The atomic push of ${DEFAULT_BRANCH} and the release tags was rejected although the branch did not move (see git's message above). The GitHub App '${APP_SLUG}' must be the bypass actor on the ${DEFAULT_BRANCH} ruleset and on any tag ruleset (run: version-bump doctor --app-id <APP_ID>)."
+          echo "::error::The atomic push of ${DEFAULT_BRANCH} and the release tags was rejected although the branch did not move (see git's message above). If a tag already exists, delete it or bump past it. Otherwise the deploy key needs write access, and deploy keys must be the bypass actor on the ${DEFAULT_BRANCH} ruleset and on any tag ruleset (run: version-bump doctor)."
           exit 1
