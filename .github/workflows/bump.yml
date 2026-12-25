@@ -217,16 +217,22 @@ jobs:
           # A hook must not be able to change this config, or a workflow, which could
           # read the key on the next push. Under .github/ only plainly named files
           # that the committed config names may change.
-          committed_config="$(git show "HEAD:$CONFIG")"
+          config="$(git ls-files --full-name --error-unmatch -- "$CONFIG")"
+          git show "HEAD:$config" | python3 -I -c '
+          import sys, tomllib
+          for stream in tomllib.load(sys.stdin.buffer)["stream"]:
+              for spec in [stream["source"], *stream.get("targets", [])]:
+                  print(spec["file"])
+          ' > "$RUNNER_TEMP/declared.txt"
           while IFS= read -r -d '' path; do
             allowed=true
             case "$path" in
-              "$CONFIG") allowed=false ;;
+              "$config") allowed=false ;;
               .github/*)
-                [[ "$path" =~ ^[A-Za-z0-9._/-]+$ && "$committed_config" == *"\"$path\""* ]] || allowed=false ;;
+                [[ "$path" =~ ^[A-Za-z0-9._/-]+$ ]] && grep -qxF -- "$path" "$RUNNER_TEMP/declared.txt" || allowed=false ;;
             esac
             if [ "$allowed" = false ]; then
-              echo "::error::The bump changes $CONFIG, or a file under .github/ that it does not name as a source or target."
+              echo "::error::The bump changes $config, or a file under .github/ that it does not name as a source or target."
               exit 1
             fi
           done < <(git diff --cached --no-renames --name-only -z)
@@ -265,7 +271,8 @@ jobs:
             exit 0
           fi
           git fetch origin "$DEFAULT_BRANCH"
-          if [ "$(git rev-parse "origin/${DEFAULT_BRANCH}")" != "$(git rev-parse 'HEAD^')" ]; then
+          remote_head="$(git rev-parse FETCH_HEAD)"
+          if [ "$remote_head" != "$(git rev-parse 'HEAD^')" ]; then
             echo "::notice::${DEFAULT_BRANCH} moved during this run; the newer push's own run folds everything."
             exit 0
           fi
