@@ -17,7 +17,7 @@ are declared in `.github/version-bump.toml`, not coded per repo.
 
 On every push to the default branch, `bump.yml`:
 
-1. skips itself when the head commit is authored by `github-actions[bot]` and its
+1. skips itself when the head commit is committed by `github-actions[bot]` and its
    subject starts with `chore(version)` (guard 1 against cascades);
 2. checks out the default branch with full history;
 3. runs `version-bump plan`: pending commits are the first-parent commits after
@@ -29,15 +29,19 @@ On every push to the default branch, `bump.yml`:
    truth first, then every target), then each bumped stream's `after` hooks;
 5. re-plans the working tree and requires nothing pending (the commit is
    self-consistent);
-6. commits `chore(version): bump <stream> to X.Y.Z[, ...]` with the folded
-   commits in the body, creates each bumped stream's `tag` locally at that
-   commit (a tag on a different commit is a hard error, so a conflict fails
-   before anything is pushed), then pushes the branch and every tag in ONE
-   `git push --atomic`. If the push is rejected because the branch moved, it
-   exits 0 (the newer push's run folds everything); any other rejection fails,
-   naming the bypass actor it needs. Adopters with a tag ruleset must add deploy
-   keys as a bypass actor there too (`doctor` does not check tag rulesets). Only
-   this step can read the deploy key.
+6. hands the change as a patch to a second job on a fresh runner. That job alone
+   can read the deploy key, and it runs no hooks or project tools. It refuses a
+   change under `.github/` to a file the config does not name, commits
+   `chore(version): bump <stream> to X.Y.Z[, ...]` with the folded commits in the
+   body, tags it with each bumped stream's `tag`, and pushes the branch and every
+   tag in ONE `git push --atomic`. If the push is rejected because the branch
+   moved, it exits 0 (the newer push's run folds everything); any other
+   rejection, such as a tag that already exists, fails and names the bypass actor
+   it needs. Adopters with a tag ruleset must add deploy keys as a bypass actor
+   there too (`doctor` does not check tag rulesets).
+
+Hooks still decide what goes into the files they generate, and that is pushed to
+the default branch without review, so run only tools you trust.
 
 On every pull request, `guard.yml` runs `version-bump guard`: it fails when any
 stream's source value or target value differs between the merge base and the

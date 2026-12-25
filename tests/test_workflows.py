@@ -39,13 +39,13 @@ def test_bump_workflow_never_interpolates_plan_strings_into_shell():
     assert "echo ${{ secrets" not in text
 
 
-def test_only_the_push_step_sees_the_deploy_key():
+def test_the_deploy_key_stays_out_of_the_job_that_runs_hooks():
     text = (ROOT / ".github/workflows/bump.yml").read_text()
-    steps = text.split("      - name: ")[1:]
-    assert [s.splitlines()[0] for s in steps if "secrets." in s] == [
-        "Commit, tag and push atomically"
-    ]
-    assert "persist-credentials: true" not in text
+    bump, push = text.split("\n  push:\n")
+    assert "version-bump --config" in bump and "secrets." not in bump
+    assert push.count("secrets.") == 1
+    assert "uv run" not in push and "BOT_DIR" not in push
+    assert text.count("persist-credentials: false") == text.count("actions/checkout@")
 
 
 def test_every_action_in_reusable_and_alias_workflows_is_sha_pinned():
@@ -67,12 +67,7 @@ def test_bump_pushes_branch_and_tags_in_one_atomic_push():
     assert "TAG_REFS" in pushes[0]
     assert "Create and push release tags" not in text
     assert "steps.push.outputs.pushed" not in text
-    # tags are created locally (before the push), right after the commit
-    assert (
-        text.index("git commit -F")
-        < text.index('version-bump --config "$CONFIG" tag')
-        < text.index("git push")
-    )
+    assert text.index("git commit -F") < text.index("git tag --") < text.index("git push")
 
 
 RESUME = re.compile(r'echo "::\$\{?\w+\}?::"')
@@ -85,7 +80,7 @@ def test_bump_prints_of_commit_derived_text_are_wrapped_in_stop_commands():
         for i, ln in enumerate(lines)
         if ln.strip().startswith('cat "$RUNNER_TEMP/') or "git --no-pager log" in ln
     ]
-    assert len(printers) >= 4, printers  # plan, replan, git log, tags
+    assert len(printers) >= 3, printers  # plan, replan, git log
     for i in printers:
         stops = [j for j, ln in enumerate(lines[:i]) if "::stop-commands::" in ln]
         assert stops, f"line {i + 1}: print without a preceding ::stop-commands::"

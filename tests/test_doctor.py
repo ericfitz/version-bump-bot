@@ -15,7 +15,7 @@ def fetcher(repo="repo_ok", rulesets="rulesets_ok", ruleset="ruleset_ok", keys="
         "repos/ericfitz/example": f"{repo}.json",
         "repos/ericfitz/example/rulesets?targets=branch": f"{rulesets}.json",
         "repos/ericfitz/example/rulesets/42": f"{ruleset}.json",
-        "repos/ericfitz/example/keys": f"{keys}.json",
+        "repos/ericfitz/example/keys?per_page=100": f"{keys}.json",
     }
     calls = []
 
@@ -82,11 +82,14 @@ def test_no_ruleset_prints_post(cfg_path):
 
 
 def test_deploy_key_must_be_the_only_writer(cfg_path):
-    for keys in ("keys_none", "keys_two"):
+    for keys, fix in (
+        ("keys_none", "scripts/set-deploy-key.sh ericfitz/example"),
+        ("keys_two", "gh repo deploy-key delete 2 -R ericfitz/example"),
+    ):
         findings = run_doctor("ericfitz/example", cfg_path, fetcher(keys=keys))
         by = {f.check: f for f in findings}
         assert by["bypass actor"].ok and not by["deploy key"].ok
-        assert "set-deploy-key.sh ericfitz/example" in by["deploy key"].fix
+        assert by["deploy key"].fix == fix
 
 
 def test_invalid_config_is_a_finding(tmp_path):

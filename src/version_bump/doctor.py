@@ -30,6 +30,7 @@ _STRIP_KEYS = (
     "current_user_can_bypass",
 )
 
+DEPLOY_KEY_TITLE = "version-bump-bot"  # set by scripts/set-deploy-key.sh
 # Rulesets name deploy keys as a class: this covers every write deploy key of the repo.
 _DEPLOY_KEY_ACTOR = {"actor_id": None, "actor_type": "DeployKey", "bypass_mode": "always"}
 
@@ -227,14 +228,20 @@ def run_doctor(
                 fix,
             )
         )
-    keys = [k for k in fetch(f"repos/{repo_slug}/keys") if not k.get("read_only", True)]
+    writers = [
+        k for k in fetch(f"repos/{repo_slug}/keys?per_page=100") if not k.get("read_only", True)
+    ]
+    others = [k for k in writers if k.get("title") != DEPLOY_KEY_TITLE]
+    fixes = [f"gh repo deploy-key delete {k['id']} -R {repo_slug}" for k in others]
+    if len(writers) - len(others) != 1:
+        fixes.append(f"scripts/set-deploy-key.sh {repo_slug}")
     findings.append(
         Finding(
-            len(keys) == 1,
+            not fixes,
             "deploy key",
-            f"expected exactly one deploy key with write access, found {len(keys)}: "
-            f"{[k.get('title') for k in keys]}",
-            None if len(keys) == 1 else f"scripts/set-deploy-key.sh {repo_slug}",
+            f"expected {DEPLOY_KEY_TITLE!r} as the only deploy key with write access, found "
+            f"{[k.get('title') for k in writers]}",
+            "\n".join(fixes) or None,
         )
     )
 
